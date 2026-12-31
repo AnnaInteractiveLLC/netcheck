@@ -2,5 +2,8 @@
 name = "netcheck"
 version = "0.1.0"
 edition = "2021"
+description = "Find out where your internet connection is broken: Mac to router, router to modem, or modem to ISP"
+license = "MIT"
+repository = "https://github.com/AnnaInteractiveLLC/netcheck"
 
 [dependencies]
