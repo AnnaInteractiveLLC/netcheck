@@ -24,9 +24,10 @@ pub enum Link {
 pub struct Findings {
     pub link: Link,
     pub router: Reach,
-    pub modem: Reach,
-    /// The modem address is known to be right: seen on an earlier good run, or given by the user.
-    pub modem_known: bool,
+    /// None when no modem address could be found. Many modems don't have one.
+    pub modem: Option<Reach>,
+    /// The router's own report on its modem port. None if it won't say.
+    pub modem_port: Option<bool>,
     /// None when no ISP hop has been recorded for this network.
     pub isp: Option<Reach>,
     pub internet: Reach,
@@ -48,7 +49,11 @@ pub enum Verdict {
     NoRouter,
     RouterDown,
     RouterToModem,
-    /// Past the router, but the modem address was never confirmed.
+    /// The router says nothing is connected to its modem port.
+    ModemPortDown,
+    /// The modem can't be checked, but the router says it's connected.
+    LikelyModemToIsp,
+    /// Past the router, with nothing to say about the modem.
     PastRouter,
     ModemToIsp,
     /// The ISP's first hop answers, so the fault is deeper in their network.
@@ -74,7 +79,7 @@ pub fn decide(f: &Findings) -> Verdict {
         Reach::Lossy => {
             return Verdict::Unstable(if f.router == Reach::Lossy {
                 Segment::MacToRouter
-            } else if f.modem == Reach::Lossy {
+            } else if f.modem == Some(Reach::Lossy) {
                 Segment::RouterToModem
             } else {
                 Segment::ModemToIsp
@@ -84,12 +89,17 @@ pub fn decide(f: &Findings) -> Verdict {
     }
     if f.isp.is_some_and(|r| !down(r)) {
         Verdict::InsideIsp
-    } else if !down(f.modem) {
+    } else if f.modem.is_some_and(|r| !down(r)) {
         Verdict::ModemToIsp
-    } else if down(f.router) {
+    } else if f.modem_port == Some(false) {
+        // The router told us this, so the router itself is fine.
+        Verdict::ModemPortDown
+    } else if down(f.router) && f.modem_port.is_none() {
         Verdict::RouterDown
-    } else if f.modem_known {
+    } else if f.modem.is_some() {
         Verdict::RouterToModem
+    } else if f.modem_port == Some(true) {
+        Verdict::LikelyModemToIsp
     } else {
         Verdict::PastRouter
     }
@@ -100,8 +110,8 @@ impl Verdict {
         match self {
             Verdict::Healthy => 0,
             Verdict::NotConnected | Verdict::NoAddress | Verdict::NoRouter | Verdict::RouterDown => 1,
-            Verdict::RouterToModem | Verdict::PastRouter => 2,
-            Verdict::ModemToIsp | Verdict::InsideIsp => 3,
+            Verdict::RouterToModem | Verdict::ModemPortDown | Verdict::PastRouter => 2,
+            Verdict::ModemToIsp | Verdict::LikelyModemToIsp | Verdict::InsideIsp => 3,
             Verdict::Dns => 4,
             Verdict::Unstable(_) => 5,
         }
@@ -115,6 +125,8 @@ impl Verdict {
             Verdict::NoRouter => "The problem is between your Mac and the router: your Mac has an address but no router to send traffic to.",
             Verdict::RouterDown => "The problem is between your Mac and the router: the router isn't answering.",
             Verdict::RouterToModem => "The problem is likely between your router and modem: the router answers, the modem doesn't.",
+            Verdict::ModemPortDown => "The problem is between your router and modem: the router says nothing is connected to its modem port.",
+            Verdict::LikelyModemToIsp => "The problem is likely between your modem and your ISP: the router says the modem is connected, but I can't check the modem itself.",
             Verdict::PastRouter => "The problem is past your router, but I can't tell whether it's the modem or your ISP.",
             Verdict::ModemToIsp => "The problem is between your modem and your ISP: your router and modem both answer.",
             Verdict::InsideIsp => "The problem is inside your ISP's network: your equipment and their first hop both answer.",
@@ -145,10 +157,18 @@ impl Verdict {
                 "Restart the modem, wait until its lights settle, then restart the router.",
                 "Some routers stop reaching the modem when the ISP drops. If the modem's online light is off or blinking, suspect the ISP.",
             ],
+            Verdict::ModemPortDown => &[
+                "Check that the modem has power.",
+                "Unplug and replug the cable between the modem and the router's WAN port, or try another cable.",
+            ],
+            Verdict::LikelyModemToIsp => &[
+                "Check the modem's lights. Online light off or blinking: suspect the ISP. No lights: it's the modem's power.",
+                "Some routers say the modem is connected even when it isn't, so check that cable too.",
+                "Restart the modem once. If that doesn't help, check for an outage or call your ISP.",
+            ],
             Verdict::PastRouter => &[
                 "Check the modem's lights. No power: it's the modem. Online light off or blinking: suspect the ISP.",
                 "Check the cable between the modem and the router's WAN port.",
-                "Run netcheck once while the internet works, so it can confirm your modem's address for next time.",
             ],
             Verdict::ModemToIsp => &[
                 "Check the modem's online light and the cable coming in from the wall.",
@@ -181,8 +201,8 @@ mod tests {
     const GOOD: Findings = Findings {
         link: Link::Ready,
         router: Up,
-        modem: Up,
-        modem_known: true,
+        modem: Some(Up),
+        modem_port: None,
         isp: Some(Up),
         internet: Up,
         dns: true,
@@ -196,12 +216,12 @@ mod tests {
 
     #[test]
     fn silent_boxes_dont_matter_when_the_internet_works() {
-        assert_eq!(decide(&Findings { router: Down, modem: Down, isp: None, ..GOOD }), Verdict::Healthy);
+        assert_eq!(decide(&Findings { router: Down, modem: Some(Down), isp: None, ..GOOD }), Verdict::Healthy);
     }
 
     #[test]
     fn mac_side_faults() {
-        let f = Findings { router: Down, modem: Down, ..ISP_OUT };
+        let f = Findings { router: Down, modem: None, ..ISP_OUT };
         assert_eq!(decide(&f), Verdict::RouterDown);
         assert_eq!(decide(&Findings { link: Link::Disconnected, ..f }), Verdict::NotConnected);
         assert_eq!(decide(&Findings { link: Link::NoAddress, ..f }), Verdict::NoAddress);
@@ -210,8 +230,22 @@ mod tests {
 
     #[test]
     fn modem_silent() {
-        assert_eq!(decide(&Findings { modem: Down, ..ISP_OUT }), Verdict::RouterToModem);
-        assert_eq!(decide(&Findings { modem: Down, modem_known: false, ..ISP_OUT }), Verdict::PastRouter);
+        assert_eq!(decide(&Findings { modem: Some(Down), ..ISP_OUT }), Verdict::RouterToModem);
+    }
+
+    #[test]
+    fn modem_without_an_address() {
+        let f = Findings { modem: None, ..ISP_OUT };
+        assert_eq!(decide(&Findings { internet: Up, dns: true, ..f }), Verdict::Healthy);
+        assert_eq!(decide(&f), Verdict::PastRouter);
+        assert_eq!(decide(&Findings { modem_port: Some(true), ..f }), Verdict::LikelyModemToIsp);
+        assert_eq!(decide(&Findings { modem_port: Some(false), ..f }), Verdict::ModemPortDown);
+    }
+
+    #[test]
+    fn a_port_report_proves_the_router_is_up() {
+        let f = Findings { router: Down, modem: None, modem_port: Some(false), ..ISP_OUT };
+        assert_eq!(decide(&f), Verdict::ModemPortDown);
     }
 
     #[test]
@@ -235,7 +269,7 @@ mod tests {
     fn loss_is_blamed_on_the_first_lossy_segment() {
         let f = Findings { internet: Lossy, ..GOOD };
         assert_eq!(decide(&f), Verdict::Unstable(Segment::ModemToIsp));
-        assert_eq!(decide(&Findings { modem: Lossy, ..f }), Verdict::Unstable(Segment::RouterToModem));
-        assert_eq!(decide(&Findings { router: Lossy, modem: Lossy, ..f }), Verdict::Unstable(Segment::MacToRouter));
+        assert_eq!(decide(&Findings { modem: Some(Lossy), ..f }), Verdict::Unstable(Segment::RouterToModem));
+        assert_eq!(decide(&Findings { router: Lossy, modem: Some(Lossy), ..f }), Verdict::Unstable(Segment::MacToRouter));
     }
 }

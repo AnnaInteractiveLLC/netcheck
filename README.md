@@ -40,9 +40,11 @@ cargo install --git https://github.com/AnnaInteractiveLLC/netcheck
 netcheck
 ```
 
-Run it once while everything works. It remembers your modem and ISP addresses, which makes the answer more precise during an outage.
+Run it once while everything works. It finds and remembers your modem and ISP addresses, which makes the answer more precise during an outage.
 
-The modem is expected at `192.168.100.1`, the usual address for cable modems. If yours is different:
+It looks for your modem at the address it last used, then at common modem addresses, then right behind the router. Many modems have no address your Mac can reach. In that case `netcheck` asks the router, over UPnP, whether its modem port is connected.
+
+If your modem has an address that `netcheck` doesn't find:
 
 ```
 netcheck --modem 192.168.0.1
@@ -54,8 +56,8 @@ netcheck --modem 192.168.0.1
 |------|---------|
 | 0 | Everything works |
 | 1 | Mac to router |
-| 2 | Router to modem, or somewhere past the router if the modem's address was never confirmed |
-| 3 | Modem to ISP, or inside the ISP's network |
+| 2 | Router to modem, or somewhere past the router if nothing can be learned about the modem |
+| 3 | Modem to ISP (certain or likely), or inside the ISP's network |
 | 4 | Only name lookups (DNS) fail |
 | 5 | Connected, but losing packets |
 | 64 | Bad arguments |
@@ -64,11 +66,12 @@ netcheck --modem 192.168.0.1
 
 - It assumes the router and modem are separate boxes.
 - Some routers stop reaching the modem when the ISP drops. That looks like a router-to-modem fault, so check the modem's online light too.
+- Some routers don't support UPnP or have it turned off, and some say the modem is connected even when it isn't.
 - It checks IPv4 only.
 
 ## Privacy
 
-`netcheck` sends pings and connection attempts to `1.1.1.1` and `8.8.8.8`, and looks up `example.com` (and `apple.com` if that fails). It reports nothing to anyone. Remembered addresses stay on your Mac, in `~/Library/Application Support/netcheck/`.
+`netcheck` sends pings and connection attempts to `1.1.1.1` and `8.8.8.8`, pings common modem addresses, asks your router for its status, and looks up `example.com` (and `apple.com` if that fails). It reports nothing to anyone. Remembered addresses stay on your Mac, in `~/Library/Application Support/netcheck/`.
 
 ## License
 

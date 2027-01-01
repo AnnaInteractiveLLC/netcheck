@@ -69,6 +69,17 @@ pub struct Interface {
     pub name: String,
     pub active: bool,
     pub ip: Option<Ipv4Addr>,
+    pub mask: Option<Ipv4Addr>,
+}
+
+impl Interface {
+    /// Is this address on the Mac's own network, not past the router?
+    pub fn is_local(&self, other: Ipv4Addr) -> bool {
+        match (self.ip, self.mask) {
+            (Some(ip), Some(mask)) => u32::from(ip) & u32::from(mask) == u32::from(other) & u32::from(mask),
+            _ => false,
+        }
+    }
 }
 
 pub fn interfaces(ifconfig: &str) -> Vec<Interface> {
@@ -76,7 +87,7 @@ pub fn interfaces(ifconfig: &str) -> Vec<Interface> {
     for line in ifconfig.lines() {
         if !line.starts_with(char::is_whitespace) {
             if let Some((name, _)) = line.split_once(": ") {
-                all.push(Interface { name: name.into(), active: false, ip: None });
+                all.push(Interface { name: name.into(), active: false, ip: None, mask: None });
             }
             continue;
         }
@@ -85,8 +96,15 @@ pub fn interfaces(ifconfig: &str) -> Vec<Interface> {
         if line == "status: active" {
             current.active = true;
         } else if let Some(rest) = line.strip_prefix("inet ") {
-            let ip = rest.split_whitespace().next().and_then(|s| s.parse().ok());
-            current.ip = current.ip.or(ip);
+            if current.ip.is_none() {
+                let f: Vec<&str> = rest.split_whitespace().collect();
+                current.ip = f.first().and_then(|s| s.parse().ok());
+                current.mask = f
+                    .iter()
+                    .position(|w| *w == "netmask")
+                    .and_then(|i| u32::from_str_radix(f.get(i + 1)?.trim_start_matches("0x"), 16).ok())
+                    .map(Ipv4Addr::from);
+            }
         }
     }
     all.retain(|i| i.name.starts_with("en"));
@@ -105,16 +123,27 @@ pub fn arp_mac(out: &str) -> Option<String> {
     (mac.split(':').count() == 6).then(|| mac.to_string())
 }
 
+/// Hop number and address of every hop that answered.
+fn hops(traceroute: &str) -> impl Iterator<Item = (u32, Ipv4Addr)> + '_ {
+    traceroute.lines().filter_map(|l| {
+        let mut f = l.split_whitespace();
+        Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+    })
+}
+
 /// First address past the router that isn't the modem.
-pub fn first_isp_hop(traceroute: &str, router: Ipv4Addr, modem: Ipv4Addr) -> Option<Ipv4Addr> {
-    traceroute
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.split_whitespace();
-            f.next()?.parse::<u32>().ok()?;
-            f.next()?.parse::<Ipv4Addr>().ok()
-        })
-        .find(|ip| *ip != router && *ip != modem)
+pub fn first_isp_hop(traceroute: &str, router: Ipv4Addr, modem: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+    hops(traceroute).map(|(_, ip)| ip).find(|ip| *ip != router && Some(*ip) != modem)
+}
+
+/// The box right after the router, if its address is one used in homes.
+///
+/// ISPs use 10.x and 100.64.x for their own equipment, so those don't count.
+pub fn modem_hop(traceroute: &str) -> Option<Ipv4Addr> {
+    hops(traceroute)
+        .find(|(n, _)| *n == 2)
+        .map(|(_, ip)| ip)
+        .filter(|ip| ip.octets()[..2] == [192, 168])
 }
 
 pub fn dig_answered(out: &str) -> bool {
@@ -176,7 +205,9 @@ mod tests {
                    en1: flags=8963<UP> mtu 1500\n\tstatus: inactive\n";
         let got = interfaces(out);
         assert_eq!(got.len(), 2);
-        assert_eq!(got[0], Interface { name: "en0".into(), active: true, ip: Some(Ipv4Addr::new(192, 168, 1, 20)) });
+        assert_eq!(got[0], Interface { name: "en0".into(), active: true, ip: Some(Ipv4Addr::new(192, 168, 1, 20)), mask: Some(Ipv4Addr::new(255, 255, 255, 0)) });
+        assert!(got[0].is_local(Ipv4Addr::new(192, 168, 1, 254)));
+        assert!(!got[0].is_local(MODEM) && !got[1].is_local(MODEM));
         assert!(!got[1].active && got[1].ip.is_none());
     }
 
@@ -197,8 +228,16 @@ mod tests {
     #[test]
     fn isp_hop_skips_router_modem_and_silence() {
         let out = "traceroute to 1.1.1.1 (1.1.1.1), 5 hops max, 40 byte packets\n 1  192.168.1.1  2.5 ms\n 2  *\n 3  10.20.30.40  15.1 ms\n";
-        assert_eq!(first_isp_hop(out, ROUTER, MODEM), Some(Ipv4Addr::new(10, 20, 30, 40)));
-        assert_eq!(first_isp_hop(" 1  192.168.1.1  2 ms\n 2  *\n", ROUTER, MODEM), None);
+        assert_eq!(first_isp_hop(out, ROUTER, None), Some(Ipv4Addr::new(10, 20, 30, 40)));
+        assert_eq!(first_isp_hop(" 1  192.168.1.1  2 ms\n 2  *\n", ROUTER, None), None);
+        assert_eq!(first_isp_hop(" 1  192.168.1.1  2 ms\n 2  192.168.100.1  4 ms\n", ROUTER, Some(MODEM)), None);
+    }
+
+    #[test]
+    fn modem_hop_is_second_and_home_style() {
+        assert_eq!(modem_hop(" 1  192.168.1.1  2 ms\n 2  192.168.0.1  4 ms\n"), Some(Ipv4Addr::new(192, 168, 0, 1)));
+        assert_eq!(modem_hop(" 1  192.168.1.1  2 ms\n 2  10.20.30.40  15 ms\n"), None);
+        assert_eq!(modem_hop(" 1  192.168.1.1  2 ms\n 2  *\n 3  192.168.5.1  9 ms\n"), None);
     }
 
     #[test]

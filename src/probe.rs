@@ -5,11 +5,32 @@ use crate::verdict::{Link, Reach};
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::process::{Command, Stdio};
+use std::thread;
 use std::time::Duration;
 
 const TCP_TIMEOUT: Duration = Duration::from_secs(2);
 /// One stray lost packet is normal on Wi-Fi; two in ten is not.
 const LOSSY_PERCENT: u32 = 20;
+/// Addresses modems commonly use, most likely first.
+const MODEM_ADDRESSES: [[u8; 4]; 17] = [
+    [192, 168, 100, 1],
+    [192, 168, 0, 1],
+    [192, 168, 1, 254],
+    [192, 168, 1, 1],
+    [10, 0, 0, 1],
+    [10, 1, 10, 1],
+    [10, 0, 0, 138],
+    [192, 168, 2, 1],
+    [192, 168, 8, 1],
+    [192, 168, 10, 1],
+    [192, 168, 11, 1],
+    [192, 168, 12, 1],
+    [192, 168, 15, 1],
+    [192, 168, 50, 1],
+    [192, 168, 254, 254],
+    [192, 168, 254, 1],
+    [172, 16, 0, 1],
+];
 
 fn run(program: &str, args: &[&str]) -> String {
     match Command::new(program).args(args).stdin(Stdio::null()).output() {
@@ -116,7 +137,47 @@ pub fn dns() -> bool {
         .any(|name| parse::dig_answered(&run("/usr/bin/dig", &["+time=2", "+tries=1", name, "A"])))
 }
 
-pub fn find_isp_hop(router: Ipv4Addr, modem: Ipv4Addr) -> Option<Ipv4Addr> {
+/// Finds the modem and checks it.
+///
+/// Tries the address from the last good run, then the common ones, then the
+/// first hop past the router. Returns None if nothing turns up.
+pub fn find_modem(iface: &Interface, saved: Option<Ipv4Addr>, isp: Option<Ipv4Addr>) -> Option<(Ipv4Addr, Probe)> {
+    let check = |ip| ping_or_tcp(ip, &iface.name, &[80, 443], false);
+    let saved = saved.map(|ip| (ip, check(ip)));
+    if let Some((ip, probe)) = saved {
+        if probe.reach != Reach::Down {
+            return Some((ip, probe));
+        }
+        // It may have been replaced: look again, but remember it went silent.
+        return search_modem(iface, isp).map(|ip| (ip, check(ip))).or(Some((ip, probe)));
+    }
+    search_modem(iface, isp).map(|ip| (ip, check(ip)))
+}
+
+fn search_modem(iface: &Interface, isp: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+    thread::scope(|s| {
+        let trace = s.spawn(|| run("/usr/sbin/traceroute", &["-n", "-m", "2", "-q", "1", "-w", "1", "1.1.1.1"]));
+        let tries: Vec<_> = modem_candidates(iface, isp)
+            .map(|ip| (ip, s.spawn(move || answers_next_to_router(ip, &iface.name))))
+            .collect();
+        let found: Vec<Ipv4Addr> = tries.into_iter().filter_map(|(ip, t)| t.join().unwrap().then_some(ip)).collect();
+        let hop = parse::modem_hop(&trace.join().unwrap()).filter(|ip| !iface.is_local(*ip) && Some(*ip) != isp);
+        found.first().copied().or(hop)
+    })
+}
+
+/// Skips addresses on the Mac's own network, where another device could answer.
+fn modem_candidates(iface: &Interface, isp: Option<Ipv4Addr>) -> impl Iterator<Item = Ipv4Addr> + '_ {
+    MODEM_ADDRESSES.into_iter().map(Ipv4Addr::from).filter(move |ip| !iface.is_local(*ip) && Some(*ip) != isp)
+}
+
+/// The two-hop limit (-m 2) stops ISP equipment further out from answering.
+fn answers_next_to_router(ip: Ipv4Addr, iface: &str) -> bool {
+    let out = run("/sbin/ping", &["-n", "-c", "2", "-i", "0.3", "-t", "2", "-m", "2", "-b", iface, &ip.to_string()]);
+    parse::ping(&out).is_some_and(|p| p.received > 0)
+}
+
+pub fn find_isp_hop(router: Ipv4Addr, modem: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
     let out = run("/usr/sbin/traceroute", &["-n", "-m", "5", "-q", "1", "-w", "1", "1.1.1.1"]);
     parse::first_isp_hop(&out, router, modem)
 }
@@ -126,7 +187,16 @@ mod tests {
     use super::*;
 
     fn iface(name: &str, active: bool, ip: Option<[u8; 4]>) -> Interface {
-        Interface { name: name.into(), active, ip: ip.map(Ipv4Addr::from) }
+        Interface { name: name.into(), active, ip: ip.map(Ipv4Addr::from), mask: Some(Ipv4Addr::new(255, 255, 255, 0)) }
+    }
+
+    #[test]
+    fn candidates_leave_out_the_local_network_and_isp() {
+        let mac = iface("en0", true, Some([192, 168, 1, 20]));
+        let isp = Ipv4Addr::new(10, 0, 0, 1);
+        let got: Vec<_> = modem_candidates(&mac, Some(isp)).collect();
+        assert_eq!(got[0], Ipv4Addr::new(192, 168, 100, 1));
+        assert!(!got.contains(&isp) && !got.iter().any(|ip| mac.is_local(*ip)));
     }
 
     #[test]

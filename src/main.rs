@@ -1,6 +1,7 @@
 mod baseline;
 mod parse;
 mod probe;
+mod upnp;
 mod verdict;
 
 use baseline::Baseline;
@@ -11,7 +12,6 @@ use std::process::ExitCode;
 use std::thread;
 use verdict::{Findings, Link, Reach, Verdict};
 
-const DEFAULT_MODEM: Ipv4Addr = Ipv4Addr::new(192, 168, 100, 1);
 const INTERNET: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
 
 const HELP: &str = "\
@@ -19,7 +19,7 @@ netcheck: find out where your internet connection is broken
 
 Usage: netcheck [--modem <ip>]
 
-  --modem <ip>   Your modem's address (default: 192.168.100.1)
+  --modem <ip>   Your modem's address, if netcheck can't find it
   -h, --help     Show this help
 
 Run it once while the internet works, so it can remember your modem and ISP.
@@ -62,6 +62,10 @@ impl Printer {
             Reach::Lossy => self.paint("33", "UNSTABLE"),
             Reach::Down => self.paint("31", "FAILED  "),
         };
+        self.line(name, &tag, detail);
+    }
+
+    fn line(&self, name: &str, tag: &str, detail: &str) {
         println!("  {name:<9} {tag}  {detail}");
     }
 
@@ -96,8 +100,8 @@ fn diagnose(out: &Printer, modem_arg: Option<Ipv4Addr>) -> Verdict {
     let mut findings = Findings {
         link: local.link,
         router: Reach::Down,
-        modem: Reach::Down,
-        modem_known: false,
+        modem: None,
+        modem_port: None,
         isp: None,
         internet: Reach::Down,
         dns: false,
@@ -118,25 +122,29 @@ fn diagnose(out: &Printer, modem_arg: Option<Ipv4Addr>) -> Verdict {
     let (Link::Ready, Some(router), Some(iface)) = (local.link, local.router, &local.iface) else {
         return verdict::decide(&findings);
     };
-    let iface = iface.name.as_str();
+    let (adapter, iface) = (iface, iface.name.as_str());
     if local.vpn {
         println!("            A VPN is on. If websites fail but this looks fine, turn it off and retry.");
     }
 
     let known = probe::router_mac(router).and_then(|mac| baseline::load(&mac));
-    let modem = modem_arg.or(known.and_then(|b| b.modem)).unwrap_or(DEFAULT_MODEM);
     let isp = known.and_then(|b| b.isp);
 
     // All at once, so every step is measured under the same conditions.
-    let (router_p, modem_p, isp_p, net_p, dns) = thread::scope(|s| {
+    let (router_p, modem, port, isp_p, net_p, dns) = thread::scope(|s| {
         let router_t = s.spawn(|| probe::ping_or_tcp(router, iface, &[80, 443, 53], true));
-        let modem_t = s.spawn(|| probe::ping_or_tcp(modem, iface, &[80, 443], false));
+        let modem_t = s.spawn(|| match modem_arg {
+            Some(ip) => Some((ip, probe::ping_or_tcp(ip, iface, &[80, 443], false))),
+            None => probe::find_modem(adapter, known.and_then(|b| b.modem), isp),
+        });
+        let port_t = s.spawn(|| upnp::modem_port_connected(adapter.ip?, router));
         let isp_t = isp.map(|ip| s.spawn(move || probe::ping(ip, iface)));
         let net_t = INTERNET.map(|ip| s.spawn(move || probe::ping_or_tcp(ip, iface, &[443], false)));
         let dns_t = s.spawn(probe::dns);
         (
             router_t.join().unwrap(),
             modem_t.join().unwrap(),
+            port_t.join().unwrap(),
             isp_t.map(|t| t.join().unwrap()),
             net_t.map(|t| t.join().unwrap()),
             dns_t.join().unwrap(),
@@ -146,8 +154,8 @@ fn diagnose(out: &Printer, modem_arg: Option<Ipv4Addr>) -> Verdict {
     let mac = probe::router_mac(router);
 
     findings.router = router_p.reach;
-    findings.modem = modem_p.reach;
-    findings.modem_known = modem_arg.is_some() || known.is_some_and(|b| b.modem == Some(modem));
+    findings.modem = modem.as_ref().map(|(_, p)| p.reach);
+    findings.modem_port = port;
     findings.isp = isp_p.as_ref().map(|p| p.reach);
     findings.internet = better(net_p[0].reach, net_p[1].reach);
     findings.dns = dns;
@@ -156,7 +164,7 @@ fn diagnose(out: &Printer, modem_arg: Option<Ipv4Addr>) -> Verdict {
     if router_p.reach == Reach::Down && mac.is_some() {
         println!("            Your Mac has a recent hardware address for it, so it may have only just stopped answering.");
     }
-    out.probe("Modem", modem, &modem_p);
+    print_modem(out, modem.as_ref(), port, findings.internet);
     if let (Some(ip), Some(p)) = (isp, &isp_p) {
         out.probe("ISP", ip, p);
     }
@@ -172,17 +180,37 @@ fn diagnose(out: &Printer, modem_arg: Option<Ipv4Addr>) -> Verdict {
     let verdict = verdict::decide(&findings);
     if verdict == Verdict::Healthy {
         if let Some(mac) = mac {
-            remember(&mac, router, modem, iface, modem_p.reach != Reach::Down, known);
+            let modem = modem.filter(|(_, p)| p.reach != Reach::Down).map(|(ip, _)| ip);
+            remember(&mac, router, modem, iface, known);
         }
     }
     verdict
 }
 
-fn remember(mac: &str, router: Ipv4Addr, modem: Ipv4Addr, iface: &str, modem_up: bool, old: Option<Baseline>) {
+fn print_modem(out: &Printer, modem: Option<&(Ipv4Addr, Probe)>, port: Option<bool>, internet: Reach) {
+    let port = match port {
+        Some(true) => "; router says it's connected",
+        Some(false) => "; router says nothing is connected",
+        None => "",
+    };
+    match modem {
+        Some((ip, p)) if p.reach != Reach::Down => out.probe("Modem", *ip, p),
+        // Traffic is getting through it, so it works whether or not it answers.
+        _ if internet != Reach::Down => {
+            out.step("Modem", Reach::Up, &format!("passing traffic, but has no address I can check{port}"))
+        }
+        Some((ip, _)) => out.step("Modem", Reach::Down, &format!("{ip}  no answer{port}")),
+        None => out.line("Modem", &out.paint("33", "UNKNOWN "), &format!("no address I can check{port}")),
+    }
+}
+
+fn remember(mac: &str, router: Ipv4Addr, modem: Option<Ipv4Addr>, iface: &str, old: Option<Baseline>) {
     // Only keep an ISP hop that answers pings; a silent one proves nothing later.
     let isp = probe::find_isp_hop(router, modem).filter(|ip| probe::ping(*ip, iface).reach != Reach::Down);
     let old = old.unwrap_or_default();
-    let new = Baseline { modem: modem_up.then_some(modem).or(old.modem), isp: isp.or(old.isp) };
+    // A modem that's silent while the internet works was replaced or hides its
+    // address. Forget it, or the next outage would be blamed on it.
+    let new = Baseline { modem, isp: isp.or(old.isp) };
     if let Err(e) = baseline::save(mac, router, new) {
         eprintln!("warning: could not save addresses for next time: {e}");
     }
